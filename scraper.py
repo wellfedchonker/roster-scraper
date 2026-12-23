@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import sys
 from datetime import datetime
 
 import gspread
@@ -62,9 +61,11 @@ async def select_dropdown_smart(frame, xpath, target):
     for o in options:
         if o["text"].lower() == target_lower or o["value"].lower() == target_lower:
             await loc.select_option(value=o["value"])
+            await loc.dispatch_event("input")
             await loc.dispatch_event("change")
+            print(f"   [OK] {xpath} -> '{o['text']}' (value='{o['value']}')")
             return
-    raise ValueError(f"Could not find option '{target}' in {xpath}")
+    raise ValueError(f"Could not find option '{target}' in {xpath}. Sample: {options[:5]}")
 
 
 async def wait_for_date_option(frame, xpath, target_date_str, timeout_sec=20):
@@ -113,42 +114,70 @@ async def extract_modal_list(frame, xpath):
 
 async def scrape_all(raw_date):
     year, month, day = split_date(raw_date)
+    print(f"Target Date -> Raw: '{raw_date}' | Year: {year} | Month: {month} | Day: {day}")
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
 
+        print("1. Opening website...")
         await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
         frame = await find_frame_with_xpath(page, '//*[@id="userId"]')
 
+        print("2. Logging in...")
         await frame.locator('xpath=//*[@id="userId"]').fill(USERNAME)
         await frame.locator('xpath=//*[@id="password"]').fill(PASSWORD)
         await frame.locator('xpath=//*[@id="loginPage"]/div/button').click()
 
         await frame.locator('xpath=//*[@id="yearSelect"]').wait_for(state="visible", timeout=30000)
-        await page.wait_for_timeout(1500)
+        # Wait for the page's initial default load (e.g. 31-08-2026) to finish
+        await page.wait_for_timeout(3000)
 
-        await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
-        await page.wait_for_timeout(800)
-        await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
-        await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
-        await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
-        await page.wait_for_timeout(3500)
+        # 3. Select date and verify headerDutyInfo actually updates (retry up to 3 times)
+        header_duty = ""
+        for attempt in range(1, 4):
+            print(f"3. Selecting date (attempt {attempt}/3)...")
+            await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
+            await page.wait_for_timeout(1000)
+            await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
+            await page.wait_for_timeout(1000)
 
-        header_duty = (await frame.locator('xpath=//*[@id="headerDutyInfo"]').inner_text()).strip()
+            await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
+            await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
+
+            # Wait 10 seconds after selecting date before proceeding with further actions
+            print("   Waiting 10 seconds for dashboard data to finish loading...")
+            await page.wait_for_timeout(10000)
+
+            header_duty = (await frame.locator('xpath=//*[@id="headerDutyInfo"]').inner_text()).strip()
+            print(f"   Header Duty Info after attempt {attempt}: {header_duty}")
+
+            if day in header_duty:
+                break
+            print(f"   [!] Expected '{day}' in header, retrying...")
+            await page.wait_for_timeout(1500)
+
+        if day not in header_duty:
+            print(f"   [WARNING] Proceeding even though header shows '{header_duty}' instead of '{day}'")
+
+        print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
+        print("5. Opening Popup 1...")
         await safe_click(frame, '//*[@id="summaryCards"]/div[10]/button')
         await page.wait_for_timeout(1000)
         popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
         await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
         await page.wait_for_timeout(800)
 
+        print("6. Opening Popup 2...")
         await safe_click(frame, '//*[@id="summaryCards"]/div[9]/button')
         await page.wait_for_timeout(1000)
         popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
         await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
         await page.wait_for_timeout(800)
 
+        print("7. Logging out...")
         await safe_click(frame, '//*[@id="dashboardPage"]/div/div[1]/button')
         await page.wait_for_timeout(1000)
         await browser.close()
