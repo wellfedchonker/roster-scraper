@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -14,6 +14,8 @@ WORKSHEET_NAME = "scraped data"
 USERNAME = os.environ["SITE_USERNAME"]
 PASSWORD = os.environ["SITE_PASSWORD"]
 RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "25-December-2026"
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def split_date(raw_date):
@@ -130,7 +132,7 @@ async def scrape_all(raw_date):
         await frame.locator('xpath=//*[@id="loginPage"]/div/button').click()
 
         await frame.locator('xpath=//*[@id="yearSelect"]').wait_for(state="visible", timeout=30000)
-        # Wait for the page's initial default load (e.g. 31-08-2026) to finish
+        # Wait for the page's initial default load to finish
         await page.wait_for_timeout(3000)
 
         # 3. Select date and verify headerDutyInfo actually updates (retry up to 3 times)
@@ -206,9 +208,15 @@ def write_to_sheet(result):
     max_main_cols = max(len(r) for r in main_rows) if main_rows else 0
     main_padded = [r + [""] * (max_main_cols - len(r)) for r in main_rows]
 
+    # Current timestamp in IST (e.g., "23-12-2026 07:05:12 PM IST")
+    last_scraped = datetime.now(IST).strftime("%d-%m-%Y %I:%M:%S %p IST")
+
     ws.clear()
     updates = [
-        {"range": "A1:B1", "values": [["Header Duty Info", result["header_duty"]]]},
+        {
+            "range": "A1:D1",
+            "values": [["Header Duty Info", result["header_duty"], "Last Scraped", last_scraped]],
+        },
         {"range": "A3", "values": main_padded},
         {"range": "L2", "values": [["POPUP 1"]]},
         {"range": "L3", "values": popup1_col},
