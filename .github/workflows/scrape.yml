@@ -1,0 +1,35 @@
+name: Scrape Duty Roster
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "Date in DD-MMMM-YYYY format (e.g. 25-December-2026)"
+        required: true
+        type: string
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install playwright gspread google-auth
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run scraper
+        env:
+          TARGET_DATE: ${{ inputs.target_date }}
+          SITE_USERNAME: ${{ secrets.SITE_USERNAME }}
+          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: python scraper.py
