@@ -118,6 +118,25 @@ async def wait_for_cards_to_settle(frame, stable_checks=2, interval=1.0, timeout
         await asyncio.sleep(interval)
 
 
+async def wait_for_table_to_settle(frame, xpath, stable_checks=2, interval=1.0, timeout_sec=12):
+    """Waits until the main table HTML/text stops changing across consecutive checks."""
+    end_time = asyncio.get_event_loop().time() + timeout_sec
+    loc = frame.locator(f"xpath={xpath}")
+    await loc.wait_for(state="visible", timeout=15000)
+    last_snapshot = None
+    stable_count = 0
+    while asyncio.get_event_loop().time() < end_time:
+        current = await loc.evaluate("el => el.innerText.trim()")
+        if current and current == last_snapshot:
+            stable_count += 1
+            if stable_count >= stable_checks:
+                return
+        else:
+            stable_count = 0
+            last_snapshot = current
+        await asyncio.sleep(interval)
+
+
 async def find_card_xpath_by_label(frame, keywords):
     """
     Scans #summaryCards > div and returns the exact XPath for the button
@@ -251,13 +270,15 @@ async def scrape_all(raw_date):
                 break
             print(f"   [!] Expected '{day}' in header, retrying...")
 
-        print("4. Copying main table...")
-        main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
-
-        print("4a. Waiting for summary cards to stabilize...")
+        print("4a. Waiting for summary cards and main table to stabilize...")
         await wait_for_cards_to_settle(frame)
+        await wait_for_table_to_settle(frame, '//*[@id="tableSection"]/div[2]/table')
 
-        print("4b. Detecting XPaths for CHANGE and LEAVE cards...")
+        print("4b. Copying main table...")
+        main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
+        print(f"   [TABLE] Rows extracted: {len(main_table)}")
+
+        print("4c. Detecting XPaths for CHANGE and LEAVE cards...")
         change_xpath = await find_card_xpath_by_label(frame, POPUP_1_KEYWORDS)
         leave_xpath = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
 
