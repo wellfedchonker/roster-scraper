@@ -97,6 +97,27 @@ async def wait_for_header_date(frame, target_day, timeout_sec=15):
     return (await header_loc.inner_text()).strip()
 
 
+async def wait_for_cards_to_settle(frame, stable_checks=2, interval=1.0, timeout_sec=12):
+    """Waits until #summaryCards text stops changing across consecutive checks."""
+    end_time = asyncio.get_event_loop().time() + timeout_sec
+    last_snapshot = None
+    stable_count = 0
+    while asyncio.get_event_loop().time() < end_time:
+        current = await frame.evaluate(
+            """() => [...document.querySelectorAll('#summaryCards > div')]
+                .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())
+                .join('|')"""
+        )
+        if current and current == last_snapshot:
+            stable_count += 1
+            if stable_count >= stable_checks:
+                return
+        else:
+            stable_count = 0
+            last_snapshot = current
+        await asyncio.sleep(interval)
+
+
 async def find_card_xpath_by_label(frame, keywords):
     """
     Scans #summaryCards > div and returns the exact XPath for the button
@@ -233,6 +254,9 @@ async def scrape_all(raw_date):
         print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
+        print("4a. Waiting for summary cards to stabilize...")
+        await wait_for_cards_to_settle(frame)
+
         print("4b. Detecting XPaths for CHANGE and LEAVE cards...")
         change_xpath = await find_card_xpath_by_label(frame, POPUP_1_KEYWORDS)
         leave_xpath = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
@@ -263,7 +287,7 @@ async def scrape_all(raw_date):
                 await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
                 await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
                 await wait_for_header_date(frame, day, timeout_sec=12)
-                await page.wait_for_timeout(1000)
+                await wait_for_cards_to_settle(frame)
                 check_leave = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
 
             target_leave_xpath = check_leave or leave_xpath
