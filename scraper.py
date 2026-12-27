@@ -11,13 +11,13 @@ URL = "https://script.google.com/macros/s/AKfycbyipayfIkl9KS5zTDjXxc0ENaCagPk42z
 SPREADSHEET_ID = "1Kh2v6GRqyB5OGw4vOAgu_aE7SGCNW7fUz-ZjmK8dJi4"
 WORKSHEET_NAME = "scraped data"
 
-# Replace these with unique words/labels visible inside each summary card
+# Unique words/labels visible inside each summary card (case-insensitive)
 POPUP_1_KEYWORDS = ["CHANGE"]
 POPUP_2_KEYWORDS = ["LEAVE"]
 
 USERNAME = os.environ["SITE_USERNAME"]
 PASSWORD = os.environ["SITE_PASSWORD"]
-RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "26-December-2026"
+RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "27-December-2026"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -95,6 +95,14 @@ async def wait_for_header_date(frame, target_day, timeout_sec=15):
             return text
         await asyncio.sleep(0.5)
     return (await header_loc.inner_text()).strip()
+
+
+async def list_summary_cards(frame):
+    """Returns the flattened text of every card inside #summaryCards."""
+    return await frame.evaluate(
+        """() => [...document.querySelectorAll('#summaryCards > div')]
+            .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())"""
+    )
 
 
 async def click_card_button_by_label(frame, keywords):
@@ -204,6 +212,10 @@ async def scrape_all(raw_date):
         print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
+        print("4b. Cards visible BEFORE clicking any popup:")
+        for idx, lbl in enumerate(await list_summary_cards(frame)):
+            print(f"      Card {idx}: {lbl}")
+
         print("5. Opening Popup 1...")
         popup1_data = []
         if await click_card_button_by_label(frame, POPUP_1_KEYWORDS):
@@ -212,6 +224,7 @@ async def scrape_all(raw_date):
             popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
+            await page.wait_for_timeout(600)
         else:
             print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
 
