@@ -225,12 +225,16 @@ async def scrape_all(raw_date):
             print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
 
         print("6. Opening Popup 2...")
-        # If closing Popup 1 hid the LEAVE card, re-select the date to restore all cards
+        # If closing Popup 1 reset the dashboard (and hid LEAVE), re-select Year -> Month -> Date
         cards_now = await list_summary_cards(frame)
         if not any(k.lower() in " ".join(cards_now).lower() for k in POPUP_2_KEYWORDS):
-            print("   [!] LEAVE card disappeared after closing Popup 1 — re-selecting date to restore cards...")
+            print("   [!] LEAVE card disappeared — re-selecting Year/Month/Date to restore cards...")
+            await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
+            await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
+            await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
             await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
-            await page.wait_for_timeout(1500)
+            await wait_for_header_date(frame, day, timeout_sec=12)
+            await page.wait_for_timeout(1000)
 
         popup2_data = []
         if await click_card_button_by_label(frame, POPUP_2_KEYWORDS):
