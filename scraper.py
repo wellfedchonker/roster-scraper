@@ -11,7 +11,7 @@ URL = "https://script.google.com/macros/s/AKfycbyipayfIkl9KS5zTDjXxc0ENaCagPk42z
 SPREADSHEET_ID = "1Kh2v6GRqyB5OGw4vOAgu_aE7SGCNW7fUz-ZjmK8dJi4"
 WORKSHEET_NAME = "scraped data"
 
-# Unique words/labels visible inside each summary card (case-insensitive)
+# Labels to look for inside #summaryCards to dynamically build the button XPath
 POPUP_1_KEYWORDS = ["CHANGE"]
 POPUP_2_KEYWORDS = ["LEAVE"]
 
@@ -97,19 +97,10 @@ async def wait_for_header_date(frame, target_day, timeout_sec=15):
     return (await header_loc.inner_text()).strip()
 
 
-async def list_summary_cards(frame):
-    """Returns the flattened text of every card inside #summaryCards."""
-    return await frame.evaluate(
-        """() => [...document.querySelectorAll('#summaryCards > div')]
-            .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())"""
-    )
-
-
-async def click_card_button_by_label(frame, keywords):
+async def find_card_xpath_by_label(frame, keywords):
     """
-    Finds a card inside #summaryCards whose text contains any of the given
-    keywords (case-insensitive) and clicks the button inside that card.
-    Logs all available card labels if no match is found.
+    Scans #summaryCards > div and returns the exact XPath for the button
+    (e.g. '//*[@id="summaryCards"]/div[8]/button') whose card matches keywords.
     """
     result = await frame.evaluate(
         """(keywords) => {
@@ -120,22 +111,26 @@ async def click_card_button_by_label(frame, keywords):
                 if (keywords.some(k => text.includes(k.toLowerCase()))) {
                     const btn = cards[i].querySelector('button');
                     if (btn) {
-                        btn.click();
-                        return { clicked: true, matched: labels[i], labels };
+                        // XPath div index is 1-based
+                        return {
+                            xpath: `//*[@id="summaryCards"]/div[${i + 1}]/button`,
+                            label: labels[i],
+                            labels
+                        };
                     }
                 }
             }
-            return { clicked: false, matched: null, labels };
+            return { xpath: null, label: null, labels };
         }""",
         keywords,
     )
-    if result["clicked"]:
-        print(f"   [OK] Clicked card: {result['matched']}")
+    if result["xpath"]:
+        print(f"   [FOUND] {keywords} -> {result['xpath']} ({result['label']})")
     else:
         print(f"   [MISS] No card matched {keywords}. Available cards:")
         for idx, lbl in enumerate(result["labels"]):
-            print(f"      Card {idx}: {lbl}")
-    return result["clicked"]
+            print(f"      div[{idx + 1}]: {lbl}")
+    return result["xpath"]
 
 
 async def extract_table(frame, xpath):
@@ -212,39 +207,47 @@ async def scrape_all(raw_date):
         print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
-        print("5. Opening Popup 1...")
+        print("4b. Detecting XPaths for CHANGE and LEAVE cards...")
+        change_xpath = await find_card_xpath_by_label(frame, POPUP_1_KEYWORDS)
+        leave_xpath = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
+
+        print("5. Opening Popup 1 (CHANGE)...")
         popup1_data = []
-        if await click_card_button_by_label(frame, POPUP_1_KEYWORDS):
+        if change_xpath:
+            await safe_click(frame, change_xpath)
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
-            await page.wait_for_timeout(600)
+            await page.wait_for_timeout(1000)
             popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
-            await page.wait_for_timeout(500)
+            await page.wait_for_timeout(800)
         else:
-            print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
+            print("   [INFO] CHANGE card not present for this date.")
 
-        print("6. Opening Popup 2...")
-        # If closing Popup 1 reset the dashboard (and hid LEAVE), re-select Year -> Month -> Date
-        cards_now = await list_summary_cards(frame)
-        if not any(k.lower() in " ".join(cards_now).lower() for k in POPUP_2_KEYWORDS):
-            print("   [!] LEAVE card disappeared — re-selecting Year/Month/Date to restore cards...")
-            await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
-            await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
-            await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
-            await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
-            await wait_for_header_date(frame, day, timeout_sec=12)
-            await page.wait_for_timeout(1000)
-
+        print("6. Opening Popup 2 (LEAVE)...")
         popup2_data = []
-        if await click_card_button_by_label(frame, POPUP_2_KEYWORDS):
+        if leave_xpath:
+            # Re-check if closing Popup 1 reset the dashboard / hid LEAVE
+            check_leave = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
+            if not check_leave:
+                print("   [!] LEAVE card disappeared — re-selecting Year/Month/Date to restore cards...")
+                await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
+                await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
+                await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
+                await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
+                await wait_for_header_date(frame, day, timeout_sec=12)
+                await page.wait_for_timeout(1000)
+                check_leave = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
+
+            target_leave_xpath = check_leave or leave_xpath
+            await safe_click(frame, target_leave_xpath)
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
-            await page.wait_for_timeout(600)
+            await page.wait_for_timeout(1000)
             popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await page.wait_for_timeout(400)
         else:
-            print(f"   [INFO] Popup 2 card ({POPUP_2_KEYWORDS}) not present for this date.")
+            print("   [INFO] LEAVE card not present for this date.")
 
         print("7. Logging out...")
         await safe_click(frame, '//*[@id="dashboardPage"]/div/div[1]/button')
