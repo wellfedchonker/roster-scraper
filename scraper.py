@@ -12,8 +12,8 @@ SPREADSHEET_ID = "1Kh2v6GRqyB5OGw4vOAgu_aE7SGCNW7fUz-ZjmK8dJi4"
 WORKSHEET_NAME = "scraped data"
 
 # Replace these with unique words/labels visible inside each summary card
-POPUP_1_KEYWORDS = ["CHANGE"]
-POPUP_2_KEYWORDS = ["LEAVE"]
+POPUP_1_KEYWORDS = ["LEAVE"]
+POPUP_2_KEYWORDS = ["CHANGE"]
 
 USERNAME = os.environ["SITE_USERNAME"]
 PASSWORD = os.environ["SITE_PASSWORD"]
