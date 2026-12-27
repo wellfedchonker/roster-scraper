@@ -15,9 +15,9 @@ WORKSHEET_NAME = "scraped data"
 POPUP_1_KEYWORDS = ["CHANGE"]
 POPUP_2_KEYWORDS = ["LEAVE"]
 
-USERNAME = os.environ["wsoe"]
-PASSWORD = os.environ["wsoe*()"]
-RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "26-December-2026"
+USERNAME = os.environ["SITE_USERNAME"]
+PASSWORD = os.environ["SITE_PASSWORD"]
+RAW_DATE = os.environ["TARGET_DATE"]
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
