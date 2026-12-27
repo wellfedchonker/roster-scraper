@@ -212,10 +212,6 @@ async def scrape_all(raw_date):
         print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
-        print("4b. Cards visible BEFORE clicking any popup:")
-        for idx, lbl in enumerate(await list_summary_cards(frame)):
-            print(f"      Card {idx}: {lbl}")
-
         print("5. Opening Popup 1...")
         popup1_data = []
         if await click_card_button_by_label(frame, POPUP_1_KEYWORDS):
@@ -224,15 +220,22 @@ async def scrape_all(raw_date):
             popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
-            await page.wait_for_timeout(600)
+            await page.wait_for_timeout(500)
         else:
             print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
 
         print("6. Opening Popup 2...")
+        # If closing Popup 1 hid the LEAVE card, re-select the date to restore all cards
+        cards_now = await list_summary_cards(frame)
+        if not any(k.lower() in " ".join(cards_now).lower() for k in POPUP_2_KEYWORDS):
+            print("   [!] LEAVE card disappeared after closing Popup 1 — re-selecting date to restore cards...")
+            await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
+            await page.wait_for_timeout(1500)
+
         popup2_data = []
         if await click_card_button_by_label(frame, POPUP_2_KEYWORDS):
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
-            await page.wait_for_timeout(800)
+            await page.wait_for_timeout(600)
             popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await page.wait_for_timeout(400)
