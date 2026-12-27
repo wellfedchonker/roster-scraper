@@ -17,7 +17,7 @@ POPUP_2_KEYWORDS = ["LEAVE"]
 
 USERNAME = os.environ["SITE_USERNAME"]
 PASSWORD = os.environ["SITE_PASSWORD"]
-RAW_DATE = os.environ["TARGET_DATE"]
+RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "26-December-2026"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -101,25 +101,33 @@ async def click_card_button_by_label(frame, keywords):
     """
     Finds a card inside #summaryCards whose text contains any of the given
     keywords (case-insensitive) and clicks the button inside that card.
-    Returns True if found and clicked, False if that card isn't present today.
+    Logs all available card labels if no match is found.
     """
-    return await frame.evaluate(
+    result = await frame.evaluate(
         """(keywords) => {
-            const cards = document.querySelectorAll('#summaryCards > div');
-            for (const card of cards) {
-                const text = (card.innerText || '').toLowerCase();
+            const cards = [...document.querySelectorAll('#summaryCards > div')];
+            const labels = cards.map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim());
+            for (let i = 0; i < cards.length; i++) {
+                const text = labels[i].toLowerCase();
                 if (keywords.some(k => text.includes(k.toLowerCase()))) {
-                    const btn = card.querySelector('button');
+                    const btn = cards[i].querySelector('button');
                     if (btn) {
                         btn.click();
-                        return true;
+                        return { clicked: true, matched: labels[i], labels };
                     }
                 }
             }
-            return false;
+            return { clicked: false, matched: null, labels };
         }""",
         keywords,
     )
+    if result["clicked"]:
+        print(f"   [OK] Clicked card: {result['matched']}")
+    else:
+        print(f"   [MISS] No card matched {keywords}. Available cards:")
+        for idx, lbl in enumerate(result["labels"]):
+            print(f"      Card {idx}: {lbl}")
+    return result["clicked"]
 
 
 async def extract_table(frame, xpath):
@@ -199,17 +207,19 @@ async def scrape_all(raw_date):
         print("5. Opening Popup 1...")
         popup1_data = []
         if await click_card_button_by_label(frame, POPUP_1_KEYWORDS):
-            await page.wait_for_timeout(400)
+            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
+            await page.wait_for_timeout(600)
             popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
-            await page.wait_for_timeout(400)
+            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
         else:
             print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
 
         print("6. Opening Popup 2...")
         popup2_data = []
         if await click_card_button_by_label(frame, POPUP_2_KEYWORDS):
-            await page.wait_for_timeout(400)
+            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
+            await page.wait_for_timeout(800)
             popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await page.wait_for_timeout(400)
