@@ -11,9 +11,13 @@ URL = "https://script.google.com/macros/s/AKfycbyipayfIkl9KS5zTDjXxc0ENaCagPk42z
 SPREADSHEET_ID = "1Kh2v6GRqyB5OGw4vOAgu_aE7SGCNW7fUz-ZjmK8dJi4"
 WORKSHEET_NAME = "scraped data"
 
-USERNAME = os.environ["SITE_USERNAME"]
-PASSWORD = os.environ["SITE_PASSWORD"]
-RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "25-December-2026"
+# Replace these with unique words/labels visible inside each summary card
+POPUP_1_KEYWORDS = ["CHANGE"]
+POPUP_2_KEYWORDS = ["LEAVE"]
+
+USERNAME = os.environ["wsoe"]
+PASSWORD = os.environ["wsoe*()"]
+RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "26-December-2026"
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -81,6 +85,43 @@ async def wait_for_date_option(frame, xpath, target_date_str, timeout_sec=20):
     raise TimeoutError(f"Timed out waiting for '{target_date_str}' in {xpath}")
 
 
+async def wait_for_header_date(frame, target_day, timeout_sec=15):
+    """Polls headerDutyInfo every 0.5s and returns immediately once the date updates."""
+    end_time = asyncio.get_event_loop().time() + timeout_sec
+    header_loc = frame.locator('xpath=//*[@id="headerDutyInfo"]')
+    while asyncio.get_event_loop().time() < end_time:
+        text = (await header_loc.inner_text()).strip()
+        if target_day in text:
+            return text
+        await asyncio.sleep(0.5)
+    return (await header_loc.inner_text()).strip()
+
+
+async def click_card_button_by_label(frame, keywords):
+    """
+    Finds a card inside #summaryCards whose text contains any of the given
+    keywords (case-insensitive) and clicks the button inside that card.
+    Returns True if found and clicked, False if that card isn't present today.
+    """
+    return await frame.evaluate(
+        """(keywords) => {
+            const cards = document.querySelectorAll('#summaryCards > div');
+            for (const card of cards) {
+                const text = (card.innerText || '').toLowerCase();
+                if (keywords.some(k => text.includes(k.toLowerCase()))) {
+                    const btn = card.querySelector('button');
+                    if (btn) {
+                        btn.click();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }""",
+        keywords,
+    )
+
+
 async def extract_table(frame, xpath):
     container = frame.locator(f"xpath={xpath}")
     await container.wait_for(state="visible", timeout=15000)
@@ -132,56 +173,51 @@ async def scrape_all(raw_date):
         await frame.locator('xpath=//*[@id="loginPage"]/div/button').click()
 
         await frame.locator('xpath=//*[@id="yearSelect"]').wait_for(state="visible", timeout=30000)
-        # Wait for the page's initial default load to finish
-        await page.wait_for_timeout(3000)
+        await page.wait_for_timeout(1500)
 
-        # 3. Select date and verify headerDutyInfo actually updates (retry up to 3 times)
+        # 3. Select date and poll headerDutyInfo (retries up to 3 times if needed)
         header_duty = ""
         for attempt in range(1, 4):
             print(f"3. Selecting date (attempt {attempt}/3)...")
             await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
-            await page.wait_for_timeout(1000)
             await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
-            await page.wait_for_timeout(1000)
 
             await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
             await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
 
-            # Wait 10 seconds after selecting date before proceeding with further actions
-            print("   Waiting 10 seconds for dashboard data to finish loading...")
-            await page.wait_for_timeout(10000)
-
-            header_duty = (await frame.locator('xpath=//*[@id="headerDutyInfo"]').inner_text()).strip()
+            header_duty = await wait_for_header_date(frame, day, timeout_sec=12)
             print(f"   Header Duty Info after attempt {attempt}: {header_duty}")
 
             if day in header_duty:
+                await page.wait_for_timeout(1000)
                 break
             print(f"   [!] Expected '{day}' in header, retrying...")
-            await page.wait_for_timeout(1500)
-
-        if day not in header_duty:
-            print(f"   [WARNING] Proceeding even though header shows '{header_duty}' instead of '{day}'")
 
         print("4. Copying main table...")
         main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
 
         print("5. Opening Popup 1...")
-        await safe_click(frame, '//*[@id="summaryCards"]/div[10]/button')
-        await page.wait_for_timeout(1000)
-        popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
-        await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
-        await page.wait_for_timeout(800)
+        popup1_data = []
+        if await click_card_button_by_label(frame, POPUP_1_KEYWORDS):
+            await page.wait_for_timeout(400)
+            popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
+            await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
+            await page.wait_for_timeout(400)
+        else:
+            print(f"   [INFO] Popup 1 card ({POPUP_1_KEYWORDS}) not present for this date.")
 
         print("6. Opening Popup 2...")
-        await safe_click(frame, '//*[@id="summaryCards"]/div[9]/button')
-        await page.wait_for_timeout(1000)
-        popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
-        await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
-        await page.wait_for_timeout(800)
+        popup2_data = []
+        if await click_card_button_by_label(frame, POPUP_2_KEYWORDS):
+            await page.wait_for_timeout(400)
+            popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
+            await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
+            await page.wait_for_timeout(400)
+        else:
+            print(f"   [INFO] Popup 2 card ({POPUP_2_KEYWORDS}) not present for this date.")
 
         print("7. Logging out...")
         await safe_click(frame, '//*[@id="dashboardPage"]/div/div[1]/button')
-        await page.wait_for_timeout(1000)
         await browser.close()
 
     return {
@@ -208,7 +244,6 @@ def write_to_sheet(result):
     max_main_cols = max(len(r) for r in main_rows) if main_rows else 0
     main_padded = [r + [""] * (max_main_cols - len(r)) for r in main_rows]
 
-    # Current timestamp in IST (e.g., "23-12-2026 07:05:12 PM IST")
     last_scraped = datetime.now(IST).strftime("%d-%m-%Y %I:%M:%S %p IST")
 
     ws.clear()
