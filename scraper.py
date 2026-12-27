@@ -111,7 +111,6 @@ async def find_card_xpath_by_label(frame, keywords):
                 if (keywords.some(k => text.includes(k.toLowerCase()))) {
                     const btn = cards[i].querySelector('button');
                     if (btn) {
-                        // XPath div index is 1-based
                         return {
                             xpath: `//*[@id="summaryCards"]/div[${i + 1}]/button`,
                             label: labels[i],
@@ -131,6 +130,33 @@ async def find_card_xpath_by_label(frame, keywords):
         for idx, lbl in enumerate(result["labels"]):
             print(f"      div[{idx + 1}]: {lbl}")
     return result["xpath"]
+
+
+async def wait_for_modal_title(frame, keywords, timeout_sec=10):
+    """
+    Waits until #deploymentModal is visible and its header text contains
+    one of the expected keywords (prevents reading stale modal content).
+    """
+    modal = frame.locator('xpath=//*[@id="deploymentModal"]')
+    await modal.wait_for(state="visible", timeout=timeout_sec * 1000)
+
+    end_time = asyncio.get_event_loop().time() + timeout_sec
+    last_title = ""
+    while asyncio.get_event_loop().time() < end_time:
+        last_title = await frame.evaluate(
+            """() => {
+                const m = document.getElementById('deploymentModal');
+                if (!m) return '';
+                const hdr = m.querySelector('h1, h2, h3, h4, .modal-title, div:first-child > div:first-child');
+                return (hdr ? hdr.innerText : m.innerText.split('\\n')[0] || '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+            }"""
+        )
+        if any(k.lower() in last_title.lower() for k in keywords):
+            return last_title
+        await asyncio.sleep(0.3)
+    return last_title
 
 
 async def extract_table(frame, xpath):
@@ -200,7 +226,7 @@ async def scrape_all(raw_date):
             print(f"   Header Duty Info after attempt {attempt}: {header_duty}")
 
             if day in header_duty:
-                await page.wait_for_timeout(1000)
+                await page.wait_for_timeout(1500)
                 break
             print(f"   [!] Expected '{day}' in header, retrying...")
 
@@ -215,9 +241,10 @@ async def scrape_all(raw_date):
         popup1_data = []
         if change_xpath:
             await safe_click(frame, change_xpath)
-            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
-            await page.wait_for_timeout(1000)
+            modal_title = await wait_for_modal_title(frame, POPUP_1_KEYWORDS, timeout_sec=10)
+            await page.wait_for_timeout(800)
             popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
+            print(f"   [MODAL 1] Title: '{modal_title}' | Rows: {len(popup1_data)} | Sample: {popup1_data[:2]}")
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
             await page.wait_for_timeout(800)
@@ -241,9 +268,10 @@ async def scrape_all(raw_date):
 
             target_leave_xpath = check_leave or leave_xpath
             await safe_click(frame, target_leave_xpath)
-            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
-            await page.wait_for_timeout(1000)
+            modal_title = await wait_for_modal_title(frame, POPUP_2_KEYWORDS, timeout_sec=10)
+            await page.wait_for_timeout(800)
             popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
+            print(f"   [MODAL 2] Title: '{modal_title}' | Rows: {len(popup2_data)} | Sample: {popup2_data[:2]}")
             await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
             await page.wait_for_timeout(400)
         else:
