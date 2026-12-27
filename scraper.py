@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import gspread
@@ -11,9 +12,9 @@ URL = "https://script.google.com/macros/s/AKfycbyipayfIkl9KS5zTDjXxc0ENaCagPk42z
 SPREADSHEET_ID = "1Kh2v6GRqyB5OGw4vOAgu_aE7SGCNW7fUz-ZjmK8dJi4"
 WORKSHEET_NAME = "scraped data"
 
-# Labels to look for inside #summaryCards to dynamically build the button XPath
 POPUP_1_KEYWORDS = ["CHANGE"]
 POPUP_2_KEYWORDS = ["LEAVE"]
+TOTAL_KEYWORDS = ["TOTAL"]
 
 USERNAME = os.environ["SITE_USERNAME"]
 PASSWORD = os.environ["SITE_PASSWORD"]
@@ -22,9 +23,14 @@ RAW_DATE = os.environ["TARGET_DATE"]  # e.g., "27-December-2026"
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def split_date(raw_date):
+def split_date(raw_date: str):
     dt = datetime.strptime(raw_date.strip(), "%d-%B-%Y")
     return str(dt.year), dt.strftime("%B"), dt.strftime("%d-%m-%Y")
+
+
+def extract_first_int(text: str):
+    m = re.search(r"\d+", text or "")
+    return int(m.group()) if m else None
 
 
 async def find_frame_with_xpath(page, xpath, timeout_sec=30):
@@ -36,171 +42,145 @@ async def find_frame_with_xpath(page, xpath, timeout_sec=30):
                     return frame
             except Exception:
                 pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
     raise TimeoutError(f"Could not find element {xpath} in any frame.")
 
 
-async def safe_click(frame, xpath, retries=3):
-    for attempt in range(retries):
-        try:
-            btn = frame.locator(f"xpath={xpath}")
-            await btn.wait_for(state="visible", timeout=15000)
-            await btn.click(timeout=10000)
-            return
-        except Exception as e:
-            if attempt == retries - 1:
-                raise e
-            await asyncio.sleep(1.5)
-
-
-async def select_dropdown_smart(frame, xpath, target):
-    loc = frame.locator(f"xpath={xpath}")
-    await loc.wait_for(state="visible", timeout=15000)
-    options = await loc.evaluate(
-        """sel => [...sel.options].map(o => ({
-            value: o.value,
-            text: o.text.trim()
-        }))"""
+async def get_dashboard_snapshot(frame):
+    """
+    Captures the current state of the dashboard in a single JS call:
+    selected dropdown values, header text, all summary cards, and main table size/signature.
+    """
+    return await frame.evaluate(
+        """() => {
+            const val = (id) => {
+                const el = document.getElementById(id);
+                return el && el.selectedIndex >= 0 ? el.options[el.selectedIndex].text.trim() : '';
+            };
+            const header = (document.getElementById('headerDutyInfo')?.innerText || '').trim();
+            const cards = [...document.querySelectorAll('#summaryCards > div')].map((c, idx) => ({
+                index: idx + 1,
+                text: (c.innerText || '').replace(/\\s+/g, ' ').trim()
+            }));
+            const tableEl = document.querySelector('#tableSection table');
+            const tableRows = tableEl ? tableEl.querySelectorAll('tr').length : 0;
+            const tableSig = tableEl ? (tableEl.innerText || '').trim().slice(0, 120) : '';
+            return {
+                year: val('yearSelect'),
+                month: val('monthSelect'),
+                date: val('dateSelect'),
+                header,
+                cards,
+                tableRows,
+                tableSig
+            };
+        }"""
     )
 
-    target_lower = target.strip().lower()
+
+async def select_dropdown_by_text(frame, elem_id, target_text):
+    loc = frame.locator(f"xpath=//*[@id='{elem_id}']")
+    await loc.wait_for(state="visible", timeout=15000)
+    options = await loc.evaluate(
+        "sel => [...sel.options].map(o => ({ value: o.value, text: o.text.trim() }))"
+    )
+    target_lower = target_text.strip().lower()
     for o in options:
         if o["text"].lower() == target_lower or o["value"].lower() == target_lower:
             await loc.select_option(value=o["value"])
             await loc.dispatch_event("input")
             await loc.dispatch_event("change")
-            print(f"   [OK] {xpath} -> '{o['text']}' (value='{o['value']}')")
             return
-    raise ValueError(f"Could not find option '{target}' in {xpath}. Sample: {options[:5]}")
+    raise ValueError(f"Option '{target_text}' not found in #{elem_id}. Sample: {options[:5]}")
 
 
-async def wait_for_date_option(frame, xpath, target_date_str, timeout_sec=20):
+async def wait_for_option_present(frame, elem_id, target_text, timeout_sec=20):
     end_time = asyncio.get_event_loop().time() + timeout_sec
-    loc = frame.locator(f"xpath={xpath}")
+    loc = frame.locator(f"xpath=//*[@id='{elem_id}']")
     while asyncio.get_event_loop().time() < end_time:
         texts = await loc.evaluate("sel => [...sel.options].map(o => o.text.trim())")
-        if target_date_str in texts:
+        if target_text in texts:
             return
         await asyncio.sleep(0.4)
-    raise TimeoutError(f"Timed out waiting for '{target_date_str}' in {xpath}")
+    raise TimeoutError(f"Timed out waiting for '{target_text}' in #{elem_id}")
 
 
-async def wait_for_header_date(frame, target_day, timeout_sec=15):
-    """Polls headerDutyInfo every 0.5s and returns immediately once the date updates."""
-    end_time = asyncio.get_event_loop().time() + timeout_sec
-    header_loc = frame.locator('xpath=//*[@id="headerDutyInfo"]')
-    while asyncio.get_event_loop().time() < end_time:
-        text = (await header_loc.inner_text()).strip()
-        if target_day in text:
-            return text
-        await asyncio.sleep(0.5)
-    return (await header_loc.inner_text()).strip()
-
-
-async def wait_for_cards_to_settle(frame, stable_checks=2, interval=1.0, timeout_sec=12):
-    """Waits until #summaryCards text stops changing across consecutive checks."""
-    end_time = asyncio.get_event_loop().time() + timeout_sec
-    last_snapshot = None
-    stable_count = 0
-    while asyncio.get_event_loop().time() < end_time:
-        current = await frame.evaluate(
-            """() => [...document.querySelectorAll('#summaryCards > div')]
-                .map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim())
-                .join('|')"""
+async def select_and_stabilize(frame, year, month, day, max_attempts=3):
+    """
+    Only changes Year/Month if they don't already match the target date.
+    Otherwise goes straight to selecting Date, then waits until dropdowns,
+    headerDutyInfo, summary cards, and main table all match and stay stable.
+    """
+    for attempt in range(1, max_attempts + 1):
+        snap_before = await get_dashboard_snapshot(frame)
+        print(
+            f"   Checking date (attempt {attempt}/{max_attempts}) — "
+            f"current: {snap_before['year']} / {snap_before['month']} / {snap_before['date']}"
         )
-        if current and current == last_snapshot:
-            stable_count += 1
-            if stable_count >= stable_checks:
-                return
-        else:
-            stable_count = 0
-            last_snapshot = current
-        await asyncio.sleep(interval)
+
+        if snap_before["year"] != year:
+            print(f"   [CHANGE] yearSelect -> {year}")
+            await select_dropdown_by_text(frame, "yearSelect", year)
+            await asyncio.sleep(0.5)
+
+        if snap_before["month"].lower() != month.lower():
+            print(f"   [CHANGE] monthSelect -> {month}")
+            await select_dropdown_by_text(frame, "monthSelect", month)
+
+        if snap_before["date"] != day:
+            await wait_for_option_present(frame, "dateSelect", day)
+            print(f"   [CHANGE] dateSelect -> {day}")
+            await select_dropdown_by_text(frame, "dateSelect", day)
+
+        end_time = asyncio.get_event_loop().time() + 18
+        last_sig = None
+        stable_hits = 0
+
+        while asyncio.get_event_loop().time() < end_time:
+            snap = await get_dashboard_snapshot(frame)
+            matches_date = (
+                snap["year"] == year
+                and snap["month"].lower() == month.lower()
+                and snap["date"] == day
+                and day in snap["header"]
+                and snap["tableRows"] > 1
+                and len(snap["cards"]) > 0
+            )
+            current_sig = json.dumps(snap, sort_keys=True)
+
+            if matches_date and current_sig == last_sig:
+                stable_hits += 1
+                if stable_hits >= 3:
+                    print(
+                        f"   [STABLE] {snap['header']} | "
+                        f"Cards: {len(snap['cards'])} | Table rows: {snap['tableRows']}"
+                    )
+                    return snap
+            else:
+                stable_hits = 0
+                last_sig = current_sig
+
+            await asyncio.sleep(0.8)
+
+        print(f"   [!] Dashboard did not stabilize on {day}, retrying...")
+
+    raise RuntimeError(f"Failed to stabilize dashboard on {day} after {max_attempts} attempts.")
 
 
-async def wait_for_table_to_settle(frame, xpath, stable_checks=2, interval=1.0, timeout_sec=12):
-    """Waits until the main table HTML/text stops changing across consecutive checks."""
-    end_time = asyncio.get_event_loop().time() + timeout_sec
-    loc = frame.locator(f"xpath={xpath}")
-    await loc.wait_for(state="visible", timeout=15000)
-    last_snapshot = None
-    stable_count = 0
-    while asyncio.get_event_loop().time() < end_time:
-        current = await loc.evaluate("el => el.innerText.trim()")
-        if current and current == last_snapshot:
-            stable_count += 1
-            if stable_count >= stable_checks:
-                return
-        else:
-            stable_count = 0
-            last_snapshot = current
-        await asyncio.sleep(interval)
-
-
-async def find_card_xpath_by_label(frame, keywords):
-    """
-    Scans #summaryCards > div and returns the exact XPath for the button
-    (e.g. '//*[@id="summaryCards"]/div[8]/button') whose card matches keywords.
-    """
-    result = await frame.evaluate(
-        """(keywords) => {
-            const cards = [...document.querySelectorAll('#summaryCards > div')];
-            const labels = cards.map(c => (c.innerText || '').replace(/\\s+/g, ' ').trim());
-            for (let i = 0; i < cards.length; i++) {
-                const text = labels[i].toLowerCase();
-                if (keywords.some(k => text.includes(k.toLowerCase()))) {
-                    const btn = cards[i].querySelector('button');
-                    if (btn) {
-                        return {
-                            xpath: `//*[@id="summaryCards"]/div[${i + 1}]/button`,
-                            label: labels[i],
-                            labels
-                        };
-                    }
-                }
+async def find_card_from_snapshot(snap, keywords):
+    for c in snap["cards"]:
+        text_lower = c["text"].lower()
+        if any(k.lower() in text_lower for k in keywords):
+            return {
+                "xpath": f'//*[@id="summaryCards"]/div[{c["index"]}]/button',
+                "text": c["text"],
+                "expected_count": extract_first_int(c["text"]),
             }
-            return { xpath: null, label: null, labels };
-        }""",
-        keywords,
-    )
-    if result["xpath"]:
-        print(f"   [FOUND] {keywords} -> {result['xpath']} ({result['label']})")
-    else:
-        print(f"   [MISS] No card matched {keywords}. Available cards:")
-        for idx, lbl in enumerate(result["labels"]):
-            print(f"      div[{idx + 1}]: {lbl}")
-    return result["xpath"]
+    return None
 
 
-async def wait_for_modal_title(frame, keywords, timeout_sec=10):
-    """
-    Waits until #deploymentModal is visible and its header text contains
-    one of the expected keywords (prevents reading stale modal content).
-    """
-    modal = frame.locator('xpath=//*[@id="deploymentModal"]')
-    await modal.wait_for(state="visible", timeout=timeout_sec * 1000)
-
-    end_time = asyncio.get_event_loop().time() + timeout_sec
-    last_title = ""
-    while asyncio.get_event_loop().time() < end_time:
-        last_title = await frame.evaluate(
-            """() => {
-                const m = document.getElementById('deploymentModal');
-                if (!m) return '';
-                const hdr = m.querySelector('h1, h2, h3, h4, .modal-title, div:first-child > div:first-child');
-                return (hdr ? hdr.innerText : m.innerText.split('\\n')[0] || '')
-                    .replace(/\\s+/g, ' ')
-                    .trim();
-            }"""
-        )
-        if any(k.lower() in last_title.lower() for k in keywords):
-            return last_title
-        await asyncio.sleep(0.3)
-    return last_title
-
-
-async def extract_table(frame, xpath):
-    container = frame.locator(f"xpath={xpath}")
+async def extract_table(frame):
+    container = frame.locator('xpath=//*[@id="tableSection"]/div[2]/table')
     await container.wait_for(state="visible", timeout=15000)
     return await container.evaluate(
         """el => {
@@ -214,22 +194,118 @@ async def extract_table(frame, xpath):
     )
 
 
-async def extract_modal_list(frame, xpath):
-    container = frame.locator(f"xpath={xpath}")
-    await container.wait_for(state="visible", timeout=15000)
-    return await container.evaluate(
-        """el => {
+async def extract_and_verify_table(frame, snap, year, month, day, max_attempts=3):
+    """
+    Extracts the main manpower table and cross-checks its data row count
+    (total rows minus 1 header row) against the TOTAL summary card.
+    Retries after re-stabilizing the dashboard if counts don't match.
+    """
+    for attempt in range(1, max_attempts + 1):
+        main_table = await extract_table(frame)
+        total_card = await find_card_from_snapshot(snap, TOTAL_KEYWORDS)
+        expected_total = total_card["expected_count"] if total_card else None
+
+        # Exclude the header row when comparing against the TOTAL manpower count
+        data_row_count = max(0, len(main_table) - 1) if main_table else 0
+
+        if expected_total is None:
+            print(
+                f"   [TABLE] Rows extracted: {len(main_table)} "
+                f"(data rows: {data_row_count}, no TOTAL card found to verify)"
+            )
+            return main_table, None, snap
+
+        if data_row_count == expected_total:
+            print(
+                f"   [VERIFIED TABLE] Data rows: {data_row_count} "
+                f"matches TOTAL card ({expected_total})!"
+            )
+            return main_table, expected_total, snap
+
+        print(
+            f"   [!] Table mismatch (attempt {attempt}/{max_attempts}): "
+            f"extracted {data_row_count} data rows, expected TOTAL {expected_total}."
+        )
+        if attempt < max_attempts:
+            snap = await select_and_stabilize(frame, year, month, day)
+
+    return main_table, expected_total, snap
+
+
+async def extract_modal_data(frame):
+    return await frame.evaluate(
+        """() => {
+            const modal = document.getElementById('deploymentModal');
+            if (!modal) return { title: '', rows: [] };
+            const hdr = modal.querySelector('h1, h2, h3, h4, .modal-title, div:first-child > div:first-child');
+            const title = (hdr ? hdr.innerText : modal.innerText.split('\\n')[0] || '')
+                .replace(/\\s+/g, ' ').trim();
+            const listEl = document.getElementById('deploymentModalList');
             const rows = [];
-            [...el.children].forEach(child => {
-                const parts = child.innerText
-                    .split('\\n')
-                    .map(s => s.trim())
-                    .filter(Boolean);
-                if (parts.length > 0) rows.push(parts);
-            });
-            return rows;
+            if (listEl) {
+                [...listEl.children].forEach(child => {
+                    const parts = child.innerText.split('\\n').map(s => s.trim()).filter(Boolean);
+                    if (parts.length > 0) rows.push(parts);
+                });
+            }
+            return { title, rows };
         }"""
     )
+
+
+async def close_modal(frame):
+    close_btn = frame.locator('xpath=//*[@id="deploymentModal"]/div/div[1]/button')
+    if await close_btn.count() > 0 and await close_btn.is_visible():
+        await close_btn.click(timeout=10000)
+        await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=8000)
+        await asyncio.sleep(0.5)
+
+
+async def open_and_verify_popup(frame, keywords, year, month, day, max_attempts=3):
+    """
+    Re-checks the current card position, opens the modal, verifies that
+    both the modal TITLE and ROW COUNT match the summary card, and retries
+    by re-stabilizing the date if anything looks stale or reset.
+    """
+    best = {"title": "", "rows": []}
+    for attempt in range(1, max_attempts + 1):
+        snap = await get_dashboard_snapshot(frame)
+        if snap["date"] != day or day not in snap["header"]:
+            print(f"   [!] Dashboard drifted to '{snap['header']}' — restoring {day}...")
+            snap = await select_and_stabilize(frame, year, month, day)
+
+        card = await find_card_from_snapshot(snap, keywords)
+        if not card:
+            print(f"   [INFO] No card matching {keywords} on {day}.")
+            return []
+
+        print(f"   Opening {keywords} via {card['xpath']} ({card['text']}) [attempt {attempt}/{max_attempts}]...")
+        await frame.locator(f"xpath={card['xpath']}").click(timeout=10000)
+        await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="visible", timeout=10000)
+
+        end_time = asyncio.get_event_loop().time() + 10
+        while asyncio.get_event_loop().time() < end_time:
+            data = await extract_modal_data(frame)
+            best = data
+            title_ok = any(k.lower() in data["title"].lower() for k in keywords)
+            count_ok = (card["expected_count"] is None) or (len(data["rows"]) == card["expected_count"])
+            if title_ok and count_ok:
+                print(
+                    f"   [VERIFIED] Title: '{data['title']}' | "
+                    f"Rows: {len(data['rows'])} | Sample: {data['rows'][:2]}"
+                )
+                await close_modal(frame)
+                return data["rows"]
+            await asyncio.sleep(0.4)
+
+        print(
+            f"   [!] Modal mismatch (Title: '{best['title']}', "
+            f"Rows: {len(best['rows'])}, Expected: {card['expected_count']}). Retrying..."
+        )
+        await close_modal(frame)
+        await select_and_stabilize(frame, year, month, day)
+
+    return best["rows"]
 
 
 async def scrape_all(raw_date):
@@ -248,86 +324,32 @@ async def scrape_all(raw_date):
         await frame.locator('xpath=//*[@id="userId"]').fill(USERNAME)
         await frame.locator('xpath=//*[@id="password"]').fill(PASSWORD)
         await frame.locator('xpath=//*[@id="loginPage"]/div/button').click()
-
         await frame.locator('xpath=//*[@id="yearSelect"]').wait_for(state="visible", timeout=30000)
-        await page.wait_for_timeout(1500)
+        await asyncio.sleep(1.5)
 
-        # 3. Select date and poll headerDutyInfo (retries up to 3 times if needed)
-        header_duty = ""
-        for attempt in range(1, 4):
-            print(f"3. Selecting date (attempt {attempt}/3)...")
-            await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
-            await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
+        print("3. Verifying/selecting target date and waiting for full stability...")
+        snap = await select_and_stabilize(frame, year, month, day)
 
-            await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
-            await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
+        print("4. Extracting & cross-checking main manpower table against TOTAL card...")
+        main_table, expected_total, snap = await extract_and_verify_table(frame, snap, year, month, day)
+        header_duty = snap["header"]
 
-            header_duty = await wait_for_header_date(frame, day, timeout_sec=12)
-            print(f"   Header Duty Info after attempt {attempt}: {header_duty}")
+        print("5. Opening & verifying Popup 1 (CHANGE)...")
+        popup1_data = await open_and_verify_popup(frame, POPUP_1_KEYWORDS, year, month, day)
 
-            if day in header_duty:
-                await page.wait_for_timeout(1500)
-                break
-            print(f"   [!] Expected '{day}' in header, retrying...")
-
-        print("4a. Waiting for summary cards and main table to stabilize...")
-        await wait_for_cards_to_settle(frame)
-        await wait_for_table_to_settle(frame, '//*[@id="tableSection"]/div[2]/table')
-
-        print("4b. Copying main table...")
-        main_table = await extract_table(frame, '//*[@id="tableSection"]/div[2]/table')
-        print(f"   [TABLE] Rows extracted: {len(main_table)}")
-
-        print("4c. Detecting XPaths for CHANGE and LEAVE cards...")
-        change_xpath = await find_card_xpath_by_label(frame, POPUP_1_KEYWORDS)
-        leave_xpath = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
-
-        print("5. Opening Popup 1 (CHANGE)...")
-        popup1_data = []
-        if change_xpath:
-            await safe_click(frame, change_xpath)
-            modal_title = await wait_for_modal_title(frame, POPUP_1_KEYWORDS, timeout_sec=10)
-            await page.wait_for_timeout(800)
-            popup1_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
-            print(f"   [MODAL 1] Title: '{modal_title}' | Rows: {len(popup1_data)} | Sample: {popup1_data[:2]}")
-            await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
-            await frame.locator('xpath=//*[@id="deploymentModal"]').wait_for(state="hidden", timeout=5000)
-            await page.wait_for_timeout(800)
-        else:
-            print("   [INFO] CHANGE card not present for this date.")
-
-        print("6. Opening Popup 2 (LEAVE)...")
-        popup2_data = []
-        if leave_xpath:
-            # Re-check if closing Popup 1 reset the dashboard / hid LEAVE
-            check_leave = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
-            if not check_leave:
-                print("   [!] LEAVE card disappeared — re-selecting Year/Month/Date to restore cards...")
-                await select_dropdown_smart(frame, '//*[@id="yearSelect"]', year)
-                await select_dropdown_smart(frame, '//*[@id="monthSelect"]', month)
-                await wait_for_date_option(frame, '//*[@id="dateSelect"]', day)
-                await select_dropdown_smart(frame, '//*[@id="dateSelect"]', day)
-                await wait_for_header_date(frame, day, timeout_sec=12)
-                await wait_for_cards_to_settle(frame)
-                check_leave = await find_card_xpath_by_label(frame, POPUP_2_KEYWORDS)
-
-            target_leave_xpath = check_leave or leave_xpath
-            await safe_click(frame, target_leave_xpath)
-            modal_title = await wait_for_modal_title(frame, POPUP_2_KEYWORDS, timeout_sec=10)
-            await page.wait_for_timeout(800)
-            popup2_data = await extract_modal_list(frame, '//*[@id="deploymentModalList"]')
-            print(f"   [MODAL 2] Title: '{modal_title}' | Rows: {len(popup2_data)} | Sample: {popup2_data[:2]}")
-            await safe_click(frame, '//*[@id="deploymentModal"]/div/div[1]/button')
-            await page.wait_for_timeout(400)
-        else:
-            print("   [INFO] LEAVE card not present for this date.")
+        print("6. Opening & verifying Popup 2 (LEAVE)...")
+        popup2_data = await open_and_verify_popup(frame, POPUP_2_KEYWORDS, year, month, day)
 
         print("7. Logging out...")
-        await safe_click(frame, '//*[@id="dashboardPage"]/div/div[1]/button')
+        logout_btn = frame.locator('xpath=//*[@id="dashboardPage"]/div/div[1]/button')
+        if await logout_btn.count() > 0:
+            await logout_btn.click(timeout=10000)
         await browser.close()
 
     return {
+        "target_day": day,
         "header_duty": header_duty,
+        "expected_total": expected_total,
         "main_table": main_table,
         "popup1": popup1_data,
         "popup2": popup2_data,
@@ -335,6 +357,31 @@ async def scrape_all(raw_date):
 
 
 def write_to_sheet(result):
+    """
+    Safely writes scraped data to Google Sheets.
+    Refuses to clear or overwrite the sheet if the date, table, or TOTAL count looks incomplete.
+    """
+    target_day = result["target_day"]
+    header_duty = result["header_duty"] or ""
+    main_rows = result["main_table"] or []
+    expected_total = result["expected_total"]
+    data_row_count = max(0, len(main_rows) - 1) if main_rows else 0
+
+    errors = []
+    if target_day not in header_duty:
+        errors.append(f"Header '{header_duty}' does not contain target date '{target_day}'")
+    if data_row_count == 0:
+        errors.append("Main manpower table returned 0 data rows")
+    if expected_total is not None and data_row_count != expected_total:
+        errors.append(
+            f"Main table data rows ({data_row_count}) do not match TOTAL card ({expected_total})"
+        )
+
+    if errors:
+        raise RuntimeError(
+            "Aborting sheet write to protect existing data:\n  - " + "\n  - ".join(errors)
+        )
+
     sa_info = json.loads(os.environ["GCP_SA_KEY"])
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
@@ -346,8 +393,7 @@ def write_to_sheet(result):
     popup1_col = [[" ".join(row)] for row in result["popup1"]]
     popup2_col = [[" ".join(row)] for row in result["popup2"]]
 
-    main_rows = result["main_table"]
-    max_main_cols = max(len(r) for r in main_rows) if main_rows else 0
+    max_main_cols = max(len(r) for r in main_rows)
     main_padded = [r + [""] * (max_main_cols - len(r)) for r in main_rows]
 
     last_scraped = datetime.now(IST).strftime("%d-%m-%Y %I:%M:%S %p IST")
@@ -356,7 +402,7 @@ def write_to_sheet(result):
     updates = [
         {
             "range": "A1:D1",
-            "values": [["Header Duty Info", result["header_duty"], "Last Scraped", last_scraped]],
+            "values": [["Header Duty Info", header_duty, "Last Scraped", last_scraped]],
         },
         {"range": "A3", "values": main_padded},
         {"range": "L2", "values": [["POPUP 1"]]},
